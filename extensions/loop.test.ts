@@ -225,8 +225,9 @@ const said = (text: string, tools: Array<[string, string]> = []) =>
 		content: [...tools.map(([name, path]) => ({ type: "toolCall", name, arguments: { path } })), { type: "text", text }],
 	});
 
-/** Scripted novelty answers; records the prompts. */
+/** Turn the opt-in check on with scripted answers; records the prompts. */
 function novelty(answers: string[]) {
+	process.env.PI_LOOP_NOVELTY = "1";
 	const prompts: Array<{ system: string; prompt: string }> = [];
 	setNoveltyBackend(async (_model, system, prompt) => {
 		prompts.push({ system, prompt });
@@ -236,6 +237,22 @@ function novelty(answers: string[]) {
 	});
 	return prompts;
 }
+
+function resetNovelty() {
+	setNoveltyBackend(null);
+	delete process.env.PI_LOOP_NOVELTY;
+}
+
+test("by default rounds that say the same thing never stop the loop nor call the checker", async (t) => {
+	t.after(resetNovelty);
+	const prompts = novelty([]);
+	delete process.env.PI_LOOP_NOVELTY;
+	const s = setup({ model: { id: "m" } });
+	await s.loop("ask the Main whom to check");
+	for (let i = 0; i < 10; i++) await s.roundEnd(said("same"));
+	assert.equal(s.rounds().length, 11);
+	assert.equal(prompts.length, 0);
+});
 
 test("reads what a round did and said, and the checker's answer", () => {
 	const round = summarizeRound([said("Asked the Main again.", [["edit", "OUTBOX.md"]]) as never]);
@@ -247,8 +264,8 @@ test("reads what a round did and said, and the checker's answer", () => {
 	assert.equal(parseNovelty("no json"), undefined);
 });
 
-test("stops when two rounds in a row say the same thing", async (t) => {
-	t.after(() => setNoveltyBackend(null));
+test("with PI_LOOP_NOVELTY=1, stops when two rounds in a row say the same thing", async (t) => {
+	t.after(resetNovelty);
 	const prompts = novelty(['{"new": false}']);
 	const s = setup({ model: { id: "m" } });
 	await s.loop("ask the Main whom to check");
@@ -269,7 +286,7 @@ test("stops when two rounds in a row say the same thing", async (t) => {
 });
 
 test("a round with something new keeps the loop going", async (t) => {
-	t.after(() => setNoveltyBackend(null));
+	t.after(resetNovelty);
 	novelty(['{"new": true}', '{"new": true}', '{"new": false}']);
 	const s = setup({ model: { id: "m" } });
 	await s.loop("5s check the CI");
@@ -282,10 +299,7 @@ test("a round with something new keeps the loop going", async (t) => {
 });
 
 test("a failed or unreadable check, no model, or PI_LOOP_NOVELTY=0 never stops the loop", async (t) => {
-	t.after(() => {
-		setNoveltyBackend(null);
-		delete process.env.PI_LOOP_NOVELTY;
-	});
+	t.after(resetNovelty);
 	const prompts = novelty(["no json"]);
 	const s = setup({ model: { id: "m" } });
 	await s.loop("fix what fails");
@@ -306,7 +320,7 @@ test("a failed or unreadable check, no model, or PI_LOOP_NOVELTY=0 never stops t
 });
 
 test("a turn another extension starts between rounds neither counts nor resets", async (t) => {
-	t.after(() => setNoveltyBackend(null));
+	t.after(resetNovelty);
 	const prompts = novelty(['{"new": false}']);
 	const s = setup({ model: { id: "m" } });
 	await s.loop("ask the Main whom to check");

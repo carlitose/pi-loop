@@ -12,12 +12,13 @@
  * - A round the user interrupts (Esc) stops the loop. An error the user has to fix
  *   (authentication, credits, context overflow, model unavailable) stops it once the run
  *   settles; a transient one retries after the pause, at least 30 seconds.
- * - Two rounds in a row that say the same thing stop the loop. After each round the session
+ * - Rounds that say the same thing do not stop the loop by default. With PI_LOOP_NOVELTY=1,
+ *   two in a row stop it: after each round the session
  *   model compares it with the previous one: new information, a different result or progress
  *   is new; the same action, request or answer in other words is not. Measured on real
  *   sessions: a loop asking another agent the same question ran 90 rounds, and on a toy repo
  *   326 rounds in 12 minutes, each one rewording the last. A failed or unreadable check counts
- *   as new; PI_LOOP_NOVELTY=0 turns it off. Only runs a round started are compared: a turn
+ *   as new. Only runs a round started are compared: a turn
  *   another extension starts in between (a reminder, a check) neither counts nor resets.
  * - A round due while a turn is running is queued as a follow-up.
  * - Headless (`pi -p "/loop ..."`), the command holds the process open until the loop stops.
@@ -32,7 +33,7 @@ export const LOOP_TEXT_MAX_CHARS = 4000;
 export const RETRY_FLOOR_MS = 30_000;
 export const NO_LOOP_TEXT = "No loop set. Usage: /loop [30s|5m|1h] <instruction>";
 const STOP_WORDS = new Set(["stop", "clear", "off", "reset", "none", "cancel"]);
-/** Rounds in a row that say the same thing before the loop stops by itself. */
+/** With PI_LOOP_NOVELTY=1: rounds in a row that say the same thing before the loop stops. */
 export const SAME_ROUNDS_TO_STOP = 2;
 const NOVELTY_TIMEOUT_MS = 60_000;
 const NOVELTY_MAX_TOKENS = 200;
@@ -266,10 +267,10 @@ export default function loopExtension(pi: ExtensionAPI) {
 		stop(ctx);
 	});
 
-	/** Whether `later` says the same thing as `earlier`; false when the check cannot run. */
+	/** Whether `later` says the same thing as `earlier`; false when the check is off or cannot run. */
 	async function isRepeat(ctx: ExtensionContext, instruction: string, earlier: string, later: string): Promise<boolean> {
 		const model = ctx.model;
-		if (process.env.PI_LOOP_NOVELTY === "0" || !model) return false;
+		if (process.env.PI_LOOP_NOVELTY !== "1" || !model) return false;
 		try {
 			backend ??= realBackend().catch((error: unknown) => {
 				backend = null;
