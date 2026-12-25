@@ -3,15 +3,18 @@
  *
  * Each round sends the same text back to the session as a `[loop, round N]` line; when the
  * turn ends the next round starts, at once or after an optional pause. There is no
- * completion condition and no evaluator (that is `/goal`): the loop runs until stopped.
+ * completion condition and no evaluator (that is `/goal`): only `/loop clear` stops it.
  * - `/loop [<n>s|<n>m|<n>h] <text>` starts (or replaces) the loop and sends round 1 at once.
  *   The pause is the first word only when it carries its unit, so a text that starts with a
  *   bare number stays text. The text is capped at 4,000 characters.
- * - `/loop` shows status; `/loop stop` (clear/off/reset/none/cancel) stops it and cancels a
+ * - `/loop` shows status; `/loop clear` (stop/off/reset/none/cancel) stops it and cancels a
  *   pending pause.
- * - A round the user interrupts (Esc) stops the loop. An error the user has to fix
- *   (authentication, credits, context overflow, model unavailable) stops it once the run
- *   settles; a transient one retries after the pause, at least 30 seconds.
+ * - An interrupted round does not stop the loop: the next one comes after the pause, at least
+ *   10 seconds. Esc and a compaction look the same here, because ctx.compact() aborts the
+ *   running turn, and a loop that took that for a stop died at every automatic compaction.
+ * - A failed round is retried after the pause, at least 30 seconds; at least 5 minutes when the
+ *   user has to fix the error (authentication, credits, context overflow, model unavailable).
+ *   Headless, where nobody can type `/loop clear`, such an error stops the loop.
  * - Rounds that say the same thing do not stop the loop by default. With PI_LOOP_NOVELTY=1,
  *   two in a row stop it: after each round the session
  *   model compares it with the previous one: new information, a different result or progress
@@ -20,7 +23,7 @@
  *   326 rounds in 12 minutes, each one rewording the last. A failed or unreadable check counts
  *   as new. Only runs a round started are compared: a turn
  *   another extension starts in between (a reminder, a check) neither counts nor resets.
- * - A round due while a turn is running is queued as a follow-up.
+ * - A round due while Pi is busy (a turn or a compaction) waits until it is idle.
  * - Headless (`pi -p "/loop ..."`), the command holds the process open until the loop stops.
  * - Nothing is persisted: a reload, resume, or new session starts without a loop.
  */
@@ -31,6 +34,12 @@ const LOOP_MESSAGE = "loop";
 export const LOOP_TEXT_MAX_CHARS = 4000;
 /** Shortest wait before retrying a round that failed on a transient error. */
 export const RETRY_FLOOR_MS = 30_000;
+/** Shortest wait before retrying after an error the user has to fix. */
+export const FIX_FLOOR_MS = 300_000;
+/** Shortest wait after an interrupted round: time to type `/loop clear` or a message. */
+export const INTERRUPT_FLOOR_MS = 10_000;
+/** How often a due round checks whether Pi is idle. */
+export const IDLE_POLL_MS = 250;
 export const NO_LOOP_TEXT = "No loop set. Usage: /loop [30s|5m|1h] <instruction>";
 const STOP_WORDS = new Set(["stop", "clear", "off", "reset", "none", "cancel"]);
 /** With PI_LOOP_NOVELTY=1: rounds in a row that say the same thing before the loop stops. */
@@ -164,7 +173,7 @@ function statusText(loop: ActiveLoop | undefined): string {
 	return `Loop: ${loop.text}\n${rounds} · ${pause} · running ${formatDuration(Date.now() - loop.startedAt)}`;
 }
 
-type Sendable = { triggerTurn: boolean; deliverAs?: "followUp" };
+type Sendable = { triggerTurn: boolean };
 type LastMessage = { role?: string; stopReason?: string; errorMessage?: string };
 
 export default function loopExtension(pi: ExtensionAPI) {
@@ -192,22 +201,24 @@ export default function loopExtension(pi: ExtensionAPI) {
 		ctx.ui.setStatus("loop", loop ? ctx.ui.theme.fg("accent", `↻ loop ${loop.rounds}`) : undefined);
 	}
 
-	/** A round sent at agent_end continues that run; any other round queues behind a running turn. */
-	function sendRound(ctx: ExtensionContext, continuation = false): void {
+	/**
+	 * Send the round that is due once Pi is idle. A message queued in a run that a compaction
+	 * then aborts is lost, and one sent during a compaction starts a turn on top of it.
+	 */
+	function sendRound(ctx: ExtensionContext): void {
 		if (!loop) return;
+		if (!ctx.isIdle()) {
+			schedule(ctx, IDLE_POLL_MS);
+			return;
+		}
 		loop.rounds += 1;
 		showIndicator(ctx);
-		const options: Sendable = continuation || ctx.isIdle() ? { triggerTurn: true } : { triggerTurn: true, deliverAs: "followUp" };
-		send(roundText(loop.rounds, loop.text), options);
+		send(roundText(loop.rounds, loop.text), { triggerTurn: true });
 	}
 
 	/** The next round, after `delayMs`; one pending round at most. */
 	function schedule(ctx: ExtensionContext, delayMs: number): void {
 		if (!loop || timer) return;
-		if (delayMs <= 0) {
-			sendRound(ctx, true);
-			return;
-		}
 		timer = setTimeout(() => {
 			timer = undefined;
 			sendRound(sessionCtx ?? ctx);
@@ -228,7 +239,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("loop", {
-		description: "Repeat an instruction every turn until stopped: /loop [30s|5m|1h] <instruction>; /loop shows status, /loop stop ends it",
+		description: "Repeat an instruction every turn until cleared: /loop [30s|5m|1h] <instruction>; /loop shows status, /loop clear ends it",
 		handler: async (args, ctx) => {
 			sessionCtx = ctx;
 			const trimmed = args.trim();
@@ -295,7 +306,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 		lastTurnError = last?.stopReason === "error" ? (last.errorMessage ?? "unknown error") : undefined;
 		if (!loop || lastTurnError !== undefined) return; // an error is judged once the run settles
 		if (last?.stopReason === "aborted") {
-			tell(ctx, `Loop stopped by interrupt: ${stop(ctx)}`, "warning");
+			const wait = Math.max(loop.pauseMs, INTERRUPT_FLOOR_MS);
+			if (!timer) tell(ctx, `Round interrupted; the loop goes on in ${formatDuration(wait)}. /loop clear stops it.`, "info");
+			schedule(ctx, wait);
 			return;
 		}
 		const active = loop;
@@ -324,14 +337,14 @@ export default function loopExtension(pi: ExtensionAPI) {
 		lastTurnError = undefined;
 		if (!loop || message === undefined) return;
 		const kind = unrecoverableKind(message);
-		if (kind) {
+		if (kind && !ctx.hasUI) {
 			const text = `Loop stopped after an unrecoverable error (${kind}): "${message}". Run /loop again to continue: ${stop(ctx)}`;
 			send(text, { triggerTurn: false });
 			tell(ctx, text, "warning");
 			return;
 		}
-		const wait = Math.max(loop.pauseMs, RETRY_FLOOR_MS);
-		tell(ctx, `Loop round failed ("${message}"); retrying in ${formatDuration(wait)}.`, "warning");
+		const wait = Math.max(loop.pauseMs, kind ? FIX_FLOOR_MS : RETRY_FLOOR_MS);
+		tell(ctx, `Loop round failed ("${message}"); retrying in ${formatDuration(wait)}. /loop clear stops the loop.`, "warning");
 		schedule(ctx, wait);
 	});
 }

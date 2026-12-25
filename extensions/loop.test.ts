@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { afterEach, beforeEach, mock, test } from "node:test";
 
 import loopExtension, {
+	FIX_FLOOR_MS,
+	IDLE_POLL_MS,
+	INTERRUPT_FLOOR_MS,
 	NO_LOOP_TEXT,
 	NOVELTY_SYSTEM,
 	parseLoopArgs,
@@ -12,6 +15,10 @@ import loopExtension, {
 	summarizeRound,
 	unrecoverableKind,
 } from "./loop.ts";
+
+// A loop left running would keep the test process alive on real timers.
+beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+afterEach(() => mock.timers.reset());
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Sent = { message: { customType: string; content: string; display: boolean }; options: unknown };
@@ -54,9 +61,11 @@ function setup(opts: { idle?: boolean; hasUI?: boolean; model?: unknown } = {}) 
 		},
 		agentEnd: (message: unknown = assistant(), before: unknown[] = []) =>
 			on("agent_end")({ type: "agent_end", messages: [...before, message] }, ctx),
-		/** A run started by a /loop round. */
-		roundEnd: (message: unknown) =>
-			on("agent_end")({ type: "agent_end", messages: [{ role: "custom", customType: "loop", content: "[loop, round N] x" }, message] }, ctx),
+		/** A run started by a /loop round; without a pause the next round follows. */
+		roundEnd: async (message: unknown) => {
+			await on("agent_end")({ type: "agent_end", messages: [{ role: "custom", customType: "loop", content: "[loop, round N] x" }, message] }, ctx);
+			mock.timers.tick(1);
+		},
 		settled: () => on("agent_settled")({ type: "agent_settled" }, ctx),
 		sessionStart: () => on("session_start")({ type: "session_start", reason: "reload" }, ctx),
 		setIdle: (next: boolean) => {
@@ -98,26 +107,28 @@ test("sends round 1 at once and the next round as soon as a turn ends", async ()
 		options: { triggerTurn: true },
 	});
 	assert.equal(t.lastStatus(), "↻ loop 1");
-	t.setIdle(false);
 	await t.agentEnd();
+	mock.timers.tick(1);
 	assert.equal(t.rounds().length, 2);
 	assert.equal(t.rounds()[1].message.content, "[loop, round 2] fix what fails");
 	assert.deepEqual(t.rounds()[1].options, { triggerTurn: true });
 });
 
-test("waits for the pause, arms one round only, and queues it behind a running turn", async (ctx) => {
-	ctx.mock.timers.enable({ apis: ["setTimeout"] });
+test("waits for the pause, arms one round only, and holds it while Pi is busy", async () => {
 	const t = setup();
 	await t.loop("30s check the CI");
 	await t.agentEnd();
 	await t.agentEnd();
-	ctx.mock.timers.tick(29_999);
+	mock.timers.tick(29_999);
 	assert.equal(t.rounds().length, 1);
 	t.setIdle(false);
-	ctx.mock.timers.tick(1);
+	mock.timers.tick(120_000);
+	assert.equal(t.rounds().length, 1);
+	t.setIdle(true);
+	mock.timers.tick(IDLE_POLL_MS);
 	assert.equal(t.rounds().length, 2);
-	assert.deepEqual(t.rounds()[1].options, { triggerTurn: true, deliverAs: "followUp" });
-	ctx.mock.timers.tick(60_000);
+	assert.deepEqual(t.rounds()[1].options, { triggerTurn: true });
+	mock.timers.tick(60_000);
 	assert.equal(t.rounds().length, 2);
 });
 
@@ -128,15 +139,14 @@ test("shows status with rounds and pause", async () => {
 	assert.match(t.lastNote()?.msg ?? "", /^Loop: keep going\n1 round · pause 10s · running /);
 });
 
-test("stops on /loop stop, cancelling a pending pause", async (ctx) => {
-	ctx.mock.timers.enable({ apis: ["setTimeout"] });
+test("stops on /loop clear, cancelling a pending pause", async () => {
 	const t = setup();
 	await t.loop("1m keep going");
 	await t.agentEnd();
-	await t.loop("STOP");
+	await t.loop("CLEAR");
 	assert.equal(t.sent[t.sent.length - 1].message.content, "Loop stopped: keep going");
 	assert.equal(t.lastStatus(), undefined);
-	ctx.mock.timers.tick(120_000);
+	mock.timers.tick(120_000);
 	assert.equal(t.rounds().length, 1);
 	await t.loop("cancel");
 	assert.deepEqual(t.lastNote(), { msg: "No loop set", level: "info" });
@@ -149,44 +159,65 @@ test("replaces a running loop", async () => {
 	assert.deepEqual(t.rounds().map((s) => s.message.content), ["[loop, round 1] first", "[loop, round 1] second"]);
 });
 
-test("stops when the user interrupts a round", async () => {
+test("an interrupted round does not stop the loop, only /loop clear does", async () => {
 	const t = setup();
 	await t.loop("keep going");
+	for (let round = 1; round <= 3; round++) {
+		await t.agentEnd(assistant("aborted"));
+		assert.match(t.lastNote()?.msg ?? "", /^Round interrupted; the loop goes on in 10s/);
+		mock.timers.tick(INTERRUPT_FLOOR_MS - 1);
+		assert.equal(t.rounds().length, round);
+		mock.timers.tick(1);
+		assert.equal(t.rounds().length, round + 1);
+	}
 	await t.agentEnd(assistant("aborted"));
-	assert.equal(t.rounds().length, 1);
-	assert.deepEqual(t.lastNote(), { msg: "Loop stopped by interrupt: keep going", level: "warning" });
+	await t.loop("clear");
+	mock.timers.tick(120_000);
+	assert.equal(t.rounds().length, 4);
 });
 
-test("stops after an unrecoverable error once the run settles", async () => {
+test("survives a compaction that interrupts a round, without a round on top of it", async () => {
+	const t = setup();
+	await t.loop("5s keep going");
+	await t.agentEnd(assistant("aborted")); // ctx.compact() aborts the turn, then summarizes
+	t.setIdle(false);
+	mock.timers.tick(120_000);
+	assert.equal(t.rounds().length, 1);
+	t.setIdle(true);
+	mock.timers.tick(IDLE_POLL_MS);
+	assert.equal(t.rounds().length, 2);
+});
+
+test("retries an error the user has to fix after at least 5 minutes", async () => {
 	const t = setup();
 	await t.loop("keep going");
 	await t.agentEnd(assistant("error", { errorMessage: "401 Unauthorized" }));
-	assert.equal(t.rounds().length, 1);
 	await t.settled();
-	assert.match(t.lastNote()?.msg ?? "", /^Loop stopped after an unrecoverable error \(authentication\)/);
-	assert.equal(t.lastStatus(), undefined);
+	assert.match(t.lastNote()?.msg ?? "", /retrying in 5m 0s/);
+	mock.timers.tick(FIX_FLOOR_MS - 1);
+	assert.equal(t.rounds().length, 1);
+	mock.timers.tick(1);
+	assert.equal(t.rounds().length, 2);
 });
 
-test("retries a transient error after at least 30 seconds", async (ctx) => {
-	ctx.mock.timers.enable({ apis: ["setTimeout"] });
+test("retries a transient error after at least 30 seconds", async () => {
 	const t = setup();
 	await t.loop("5s keep going");
 	await t.agentEnd(assistant("error", { errorMessage: "429 rate limit" }));
 	await t.settled();
 	assert.match(t.lastNote()?.msg ?? "", /retrying in 30s/);
-	ctx.mock.timers.tick(RETRY_FLOOR_MS - 1);
+	mock.timers.tick(RETRY_FLOOR_MS - 1);
 	assert.equal(t.rounds().length, 1);
-	ctx.mock.timers.tick(1);
+	mock.timers.tick(1);
 	assert.equal(t.rounds().length, 2);
 });
 
-test("does not carry a loop into a new session", async (ctx) => {
-	ctx.mock.timers.enable({ apis: ["setTimeout"] });
+test("does not carry a loop into a new session", async () => {
 	const t = setup();
 	await t.loop("1m keep going");
 	await t.agentEnd();
 	await t.sessionStart();
-	ctx.mock.timers.tick(120_000);
+	mock.timers.tick(120_000);
 	assert.equal(t.rounds().length, 1);
 	await t.loop();
 	assert.equal(t.lastNote()?.msg, NO_LOOP_TEXT);
@@ -199,8 +230,7 @@ test("refuses an instruction over 4,000 characters", async () => {
 	assert.equal(t.rounds().length, 0);
 });
 
-test("holds a headless command open until the loop stops, pauses included", async (ctx) => {
-	ctx.mock.timers.enable({ apis: ["setTimeout"] });
+test("holds a headless command open until the loop stops, pauses included", async () => {
 	const write = mock.method(process.stderr, "write", () => true);
 	const t = setup({ hasUI: false });
 	let settled = false;
@@ -208,7 +238,7 @@ test("holds a headless command open until the loop stops, pauses included", asyn
 		settled = true;
 	});
 	await t.agentEnd();
-	ctx.mock.timers.tick(2000);
+	mock.timers.tick(2000);
 	await Promise.resolve();
 	assert.equal(t.rounds().length, 2);
 	assert.equal(settled, false);
